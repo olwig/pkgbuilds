@@ -5,6 +5,10 @@ on:
     - cron: '0 */12 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: update-versions-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   grok-build-bin:
     runs-on: ubuntu-latest
@@ -86,10 +90,23 @@ jobs:
         with:
           script: |
             const version = "${{ steps.compare.outputs.upstream_version }}";
+            const title = `New grok-build version for pkg grok-build-bin: ${version}`;
+            const existingIssues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "all",
+              per_page: 100
+            });
+
+            if (existingIssues.some(issue => !issue.pull_request && issue.title === title)) {
+              core.info(`Issue already exists for grok-build-bin ${version}; skipping creation.`);
+              return;
+            }
+
             await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title: `New grok-build version for pkg grok-build-bin: ${version}`,
+              title,
               body: `@olwig\n\nNew version found for pkg grok-build-bin: **${version}**\n\nPlease update the PKGBUILD for \`grok-build-bin\`.`
             });
             
@@ -274,9 +291,22 @@ jobs:
             const version = "${{ env.upstream_version }}";
             const commit = "${{ env.upstream_commit }}";
             const channelNote = "${{ env.channel_note }}";
+            const title = `New grok-build version for pkg grok-build: ${version}`;
+            const existingIssues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "all",
+              per_page: 100
+            });
+
+            if (existingIssues.some(issue => !issue.pull_request && issue.title === title)) {
+              core.info(`Issue already exists for grok-build ${version}; skipping creation.`);
+              return;
+            }
+
             await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title: `New grok-build version for pkg grok-build: ${version}`,
+              title,
               body: `@olwig\n\nNew version found for pkg grok-build: **${version} (${commit})**\n\n${channelNote}\n\nPlease update the PKGBUILD for \`grok-build\`.`
             });
