@@ -1,0 +1,356 @@
+name: update-grok-build-cli
+
+on:
+  schedule:
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: update-grok-build-cli
+  cancel-in-progress: false
+
+jobs:
+  grok-build-cli-bin:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+
+    steps:
+      - name: Upstream version
+        id: upstream
+        run: |
+          primary="https://x.ai/cli/unified/latest"
+          fallback="https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/latest"
+          version=""
+          source=""
+
+          fetch_pointer() {
+            local url=$1
+            local body
+            echo "Fetching $url" >&2
+            body=$(curl -fsSL --retry 3 --retry-delay 2 --max-time 30 "$url" | tr -d '\r' | head -n1 | tr -d '[:space:]') || return 1
+            printf '%s' "$body"
+          }
+
+          if version=$(fetch_pointer "$primary"); then
+            source=$primary
+          else
+            echo "Primary pointer failed, trying fallback" >&2
+            version=""
+          fi
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            if version=$(fetch_pointer "$fallback"); then
+              source=$fallback
+            else
+              echo "ERROR: could not read the unified latest version from $primary or $fallback"
+              exit 1
+            fi
+          fi
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: upstream version is not X.Y.Z: $version"
+            exit 1
+          fi
+          major=${version%%.*}
+          if (( 10#$major < 2 )); then
+            echo "ERROR: unified version is expected to be 2.x or newer: $version"
+            exit 1
+          fi
+
+          base_primary="https://x.ai/cli/unified"
+          base_fallback="https://storage.googleapis.com/grok-build-public-artifacts/cli/unified"
+          url_x86_64="${base_primary}/agent-host-${version}-linux-x86_64"
+          url_aarch64="${base_primary}/agent-host-${version}-linux-aarch64"
+
+          echo "Upstream version: $version"
+          echo "Upstream source:  $source"
+          echo "Upstream x86_64:  $url_x86_64"
+          echo "Upstream aarch64: $url_aarch64"
+          {
+            echo "version=$version"
+            echo "source=$source"
+            echo "pointer_primary=$primary"
+            echo "pointer_fallback=$fallback"
+            echo "base_primary=$base_primary"
+            echo "base_fallback=$base_fallback"
+            echo "url_x86_64=$url_x86_64"
+            echo "url_aarch64=$url_aarch64"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: AUR PKGBUILD
+        id: aur
+        run: |
+          dest="${RUNNER_TEMP}/grok-build-cli-bin"
+          pkgbuild="$dest/PKGBUILD"
+          echo "Cloning https://aur.archlinux.org/grok-build-cli-bin.git"
+          git clone --depth 1 --quiet https://aur.archlinux.org/grok-build-cli-bin.git "$dest"
+
+          read_field() {
+            local field=$1
+            local -a lines=()
+            local value
+            mapfile -t lines < <(grep -E "^${field}=.+" "$pkgbuild" || true)
+            if [[ ${#lines[@]} -ne 1 ]]; then
+              echo "ERROR: expected one ${field} in the AUR PKGBUILD" >&2
+              printf '%s lines: %s\n' "$field" "${lines[@]:-}" >&2
+              exit 1
+            fi
+            value=${lines[0]#${field}=}
+            value=${value#\"}
+            value=${value%\"}
+            value=${value#\'}
+            value=${value%\'}
+            printf '%s' "$value"
+          }
+
+          version=$(read_field pkgver)
+          rel=$(read_field pkgrel)
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: AUR pkgver is not X.Y.Z: $version"
+            exit 1
+          fi
+          if [[ ! "$rel" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: AUR pkgrel is not an integer: $rel"
+            exit 1
+          fi
+
+          srcinfo="$dest/.SRCINFO"
+          if [[ ! -f "$srcinfo" ]]; then
+            echo "ERROR: AUR .SRCINFO not found"
+            exit 1
+          fi
+
+          echo "AUR version: $version"
+          echo "AUR release: $rel"
+          echo "AUR commit:  $(git -C "$dest" rev-parse HEAD)"
+          {
+            echo "version=$version"
+            echo "rel=$rel"
+            echo "commit=$(git -C "$dest" rev-parse HEAD)"
+            echo "pkgbuild=$pkgbuild"
+            echo "srcinfo=$srcinfo"
+            echo "dir=$dest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Compare versions
+        id: compare
+        env:
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
+          AUR_VERSION: ${{ steps.aur.outputs.version }}
+          AUR_REL: ${{ steps.aur.outputs.rel }}
+        run: |
+          echo "Unified: $UPSTREAM_VERSION"
+          echo "AUR:     $AUR_VERSION-$AUR_REL"
+
+          has_update=false
+          if dpkg --compare-versions "$UPSTREAM_VERSION" gt "$AUR_VERSION"; then
+            echo "Unified version is higher than AUR. Update needed."
+            has_update=true
+          elif dpkg --compare-versions "$UPSTREAM_VERSION" eq "$AUR_VERSION"; then
+            echo "Unified and AUR versions are equal. No issue."
+          else
+            echo "AUR version is higher than unified. No issue."
+          fi
+
+          echo "has_update=$has_update" >> "$GITHUB_OUTPUT"
+
+      - name: Look for an open issue
+        id: issue
+        if: steps.compare.outputs.has_update == 'true'
+        uses: actions/github-script@v9
+        env:
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
+        with:
+          script: |
+            const title = `New grok-build CLI version for pkg grok-build-cli-bin: ${process.env.UPSTREAM_VERSION}`;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 100,
+            });
+            const found = issues.find((issue) => issue.title === title);
+            if (found) {
+              core.info(`Open issue already exists: ${found.html_url}`);
+              core.setOutput('exists', 'true');
+            } else {
+              core.info(`No open issue titled: ${title}`);
+              core.setOutput('exists', 'false');
+            }
+
+      - name: Download binaries and hash them
+        id: bins
+        if: steps.compare.outputs.has_update == 'true' && steps.issue.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.upstream.outputs.version }}
+          BASE_PRIMARY: ${{ steps.upstream.outputs.base_primary }}
+          BASE_FALLBACK: ${{ steps.upstream.outputs.base_fallback }}
+        run: |
+          hash_arch() {
+            local arch=$1
+            local object="agent-host-${VERSION}-linux-${arch}"
+            local dest="${RUNNER_TEMP}/${object}"
+            local sha_file="${RUNNER_TEMP}/${object}.sha256"
+            local url=""
+            local sha_url=""
+            local published=""
+            local bytes=""
+            local sha=""
+            local base
+
+            for base in "$BASE_PRIMARY" "$BASE_FALLBACK"; do
+              url="${base}/${object}"
+              sha_url="${url}.sha256"
+              echo "Fetching $sha_url"
+              if curl -fsSL --retry 3 --retry-delay 2 --max-time 30 "$sha_url" -o "$sha_file"; then
+                echo "Downloading $url"
+                if curl -fsSL --retry 3 --retry-delay 2 --max-time 600 "$url" -o "$dest"; then
+                  break
+                fi
+              fi
+              echo "Fetch failed from $base"
+              url=""
+            done
+
+            if [[ -z "$url" || ! -f "$dest" ]]; then
+              echo "ERROR: could not download $object"
+              exit 1
+            fi
+
+            bytes=$(wc -c < "$dest" | tr -d '[:space:]')
+            echo "$arch size: ${bytes} bytes"
+            if [[ "$bytes" -lt 100000000 ]]; then
+              echo "ERROR: $object is unexpectedly small"
+              exit 1
+            fi
+            if [[ "$(head -c 4 "$dest" | xxd -p)" != "7f454c46" ]]; then
+              echo "ERROR: $object is not an ELF binary"
+              exit 1
+            fi
+
+            published=$(awk '{print $1}' "$sha_file" | tr -d '[:space:]')
+            if [[ ! "$published" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "ERROR: published sha256 is not 64 hex chars: $published"
+              exit 1
+            fi
+
+            sha=$(sha256sum "$dest" | awk '{print $1}')
+            if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "ERROR: sha256 is not 64 hex chars: $sha"
+              exit 1
+            fi
+            if [[ "$sha" != "$published" ]]; then
+              echo "ERROR: $object sha256 $sha does not match published $published"
+              exit 1
+            fi
+
+            echo "$arch sha256: $sha"
+            echo "$arch url:    $url"
+            echo "sha256_${arch}=$sha" >> "$GITHUB_OUTPUT"
+            echo "url_${arch}=$url" >> "$GITHUB_OUTPUT"
+            echo "bytes_${arch}=$bytes" >> "$GITHUB_OUTPUT"
+          }
+
+          hash_arch x86_64
+          hash_arch aarch64
+
+      - name: Notify about new version
+        if: steps.compare.outputs.has_update == 'true' && steps.issue.outputs.exists != 'true'
+        uses: actions/github-script@v9
+        env:
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
+          UPSTREAM_SOURCE: ${{ steps.upstream.outputs.source }}
+          POINTER_PRIMARY: ${{ steps.upstream.outputs.pointer_primary }}
+          POINTER_FALLBACK: ${{ steps.upstream.outputs.pointer_fallback }}
+          AUR_VERSION: ${{ steps.aur.outputs.version }}
+          AUR_REL: ${{ steps.aur.outputs.rel }}
+          AUR_COMMIT: ${{ steps.aur.outputs.commit }}
+          AUR_PKGBUILD: ${{ steps.aur.outputs.pkgbuild }}
+          AUR_SRCINFO: ${{ steps.aur.outputs.srcinfo }}
+          SHA256_X86_64: ${{ steps.bins.outputs.sha256_x86_64 }}
+          SHA256_AARCH64: ${{ steps.bins.outputs.sha256_aarch64 }}
+          URL_X86_64: ${{ steps.bins.outputs.url_x86_64 }}
+          URL_AARCH64: ${{ steps.bins.outputs.url_aarch64 }}
+          BYTES_X86_64: ${{ steps.bins.outputs.bytes_x86_64 }}
+          BYTES_AARCH64: ${{ steps.bins.outputs.bytes_aarch64 }}
+        with:
+          script: |
+            const fs = require('fs');
+            const version = process.env.UPSTREAM_VERSION;
+            const source = process.env.UPSTREAM_SOURCE;
+            const pointerPrimary = process.env.POINTER_PRIMARY;
+            const pointerFallback = process.env.POINTER_FALLBACK;
+            const aurVersion = process.env.AUR_VERSION;
+            const aurRel = process.env.AUR_REL;
+            const aurCommit = process.env.AUR_COMMIT;
+            const shaX86 = process.env.SHA256_X86_64;
+            const shaAarch = process.env.SHA256_AARCH64;
+            const urlX86 = process.env.URL_X86_64;
+            const urlAarch = process.env.URL_AARCH64;
+            const bytesX86 = process.env.BYTES_X86_64;
+            const bytesAarch = process.env.BYTES_AARCH64;
+            const aurPkgbuild = fs.readFileSync(process.env.AUR_PKGBUILD, 'utf8').replace(/\s+$/, '');
+            const aurSrcinfo = fs.readFileSync(process.env.AUR_SRCINFO, 'utf8').replace(/\s+$/, '');
+            const title = `New grok-build CLI version for pkg grok-build-cli-bin: ${version}`;
+            const body = [
+              '@olwig',
+              '',
+              `Grok Build CLI unified stable is **${version}**.`,
+              `AUR https://aur.archlinux.org/packages/grok-build-cli-bin is **${aurVersion}-${aurRel}** (\`${aurCommit}\`).`,
+              '',
+              'This GitHub repo has no `packages/grok-build-cli-bin`. The package lives on AUR.',
+              '',
+              'AUR git: https://aur.archlinux.org/grok-build-cli-bin.git',
+              'AUR snapshot: https://aur.archlinux.org/cgit/aur.git/snapshot/grok-build-cli-bin.tar.gz',
+              '',
+              'Update the AUR PKGBUILD for `grok-build-cli-bin` to the newest version and reset the release. Don\'t forget the checksums for both Linux binaries.',
+              '',
+              '```',
+              `pkgver=${version}`,
+              'pkgrel=1',
+              '```',
+              '',
+              `sha256sums_x86_64: \`${shaX86}\``,
+              `sha256sums_aarch64: \`${shaAarch}\``,
+              '',
+              'And also be sure to recreate `.SRCINFO`!',
+              '',
+              `source_x86_64: \`agent-host-${version}-linux-x86_64::${urlX86}\``,
+              `source_aarch64: \`agent-host-${version}-linux-aarch64::${urlAarch}\``,
+              `x86_64 size: ${bytesX86} bytes`,
+              `aarch64 size: ${bytesAarch} bytes`,
+              '',
+              `pointer: ${pointerPrimary}`,
+              `pointer fallback: ${pointerFallback}`,
+              `pointer used: ${source}`,
+              'installer: https://x.ai/cli/unified/install.sh',
+              'changelog: https://grok.com/product/build/changelog',
+              'docs: https://docs.grok.com/build/whats-new',
+              '',
+              'Current AUR PKGBUILD:',
+              '',
+              '```',
+              aurPkgbuild,
+              '```',
+              '',
+              'Current AUR `.SRCINFO`:',
+              '',
+              '```',
+              aurSrcinfo,
+              '```',
+            ].join('\n');
+
+            const issue = await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+            });
+            core.info(`Created ${issue.data.html_url}`);
