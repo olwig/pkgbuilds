@@ -2,7 +2,7 @@ name: update-grok-build-cli
 
 on:
   schedule:
-    - cron: '0 */4 * * *'
+    - cron: '37 */6 * * *'
   workflow_dispatch:
 
 concurrency:
