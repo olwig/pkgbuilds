@@ -134,9 +134,6 @@ jobs:
             echo "version=$version"
             echo "rel=$rel"
             echo "commit=$(git -C "$dest" rev-parse HEAD)"
-            echo "pkgbuild=$pkgbuild"
-            echo "srcinfo=$srcinfo"
-            echo "dir=$dest"
           } >> "$GITHUB_OUTPUT"
 
       - name: Compare versions
@@ -272,8 +269,6 @@ jobs:
           AUR_VERSION: ${{ steps.aur.outputs.version }}
           AUR_REL: ${{ steps.aur.outputs.rel }}
           AUR_COMMIT: ${{ steps.aur.outputs.commit }}
-          AUR_PKGBUILD: ${{ steps.aur.outputs.pkgbuild }}
-          AUR_SRCINFO: ${{ steps.aur.outputs.srcinfo }}
           SHA256_X86_64: ${{ steps.bins.outputs.sha256_x86_64 }}
           SHA256_AARCH64: ${{ steps.bins.outputs.sha256_aarch64 }}
           URL_X86_64: ${{ steps.bins.outputs.url_x86_64 }}
@@ -282,7 +277,6 @@ jobs:
           BYTES_AARCH64: ${{ steps.bins.outputs.bytes_aarch64 }}
         with:
           script: |
-            const fs = require('fs');
             const version = process.env.UPSTREAM_VERSION;
             const source = process.env.UPSTREAM_SOURCE;
             const pointerPrimary = process.env.POINTER_PRIMARY;
@@ -296,8 +290,6 @@ jobs:
             const urlAarch = process.env.URL_AARCH64;
             const bytesX86 = process.env.BYTES_X86_64;
             const bytesAarch = process.env.BYTES_AARCH64;
-            const aurPkgbuild = fs.readFileSync(process.env.AUR_PKGBUILD, 'utf8').replace(/\s+$/, '');
-            const aurSrcinfo = fs.readFileSync(process.env.AUR_SRCINFO, 'utf8').replace(/\s+$/, '');
             const title = `New grok-build CLI version for pkg grok-build-cli-bin: ${version}`;
             const body = [
               '@olwig',
@@ -305,10 +297,7 @@ jobs:
               `Grok Build CLI unified stable is **${version}**.`,
               `AUR https://aur.archlinux.org/packages/grok-build-cli-bin is **${aurVersion}-${aurRel}** (\`${aurCommit}\`).`,
               '',
-              'This GitHub repo has no `packages/grok-build-cli-bin`. The package lives on AUR.',
-              '',
               'AUR git: https://aur.archlinux.org/grok-build-cli-bin.git',
-              'AUR snapshot: https://aur.archlinux.org/cgit/aur.git/snapshot/grok-build-cli-bin.tar.gz',
               '',
               'Update the AUR PKGBUILD for `grok-build-cli-bin` to the newest version and reset the release. Don\'t forget the checksums for both Linux binaries.',
               '',
@@ -333,18 +322,6 @@ jobs:
               'installer: https://x.ai/cli/unified/install.sh',
               'changelog: https://grok.com/product/build/changelog',
               'docs: https://docs.grok.com/build/whats-new',
-              '',
-              'Current AUR PKGBUILD:',
-              '',
-              '```',
-              aurPkgbuild,
-              '```',
-              '',
-              'Current AUR `.SRCINFO`:',
-              '',
-              '```',
-              aurSrcinfo,
-              '```',
             ].join('\n');
 
             const issue = await github.rest.issues.create({
